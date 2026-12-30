@@ -1,0 +1,108 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # 每天 03:17 UTC（北京时间 11:17）
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: '要同步的本地分支（留空 = 使用下面的默认列表）'
+        required: false
+        default: ''
+      upstream_ref:
+        description: '上游分支名（留空 = 与本地分支同名）'
+        required: false
+        default: ''
+      mode:
+        description: 'merge = 只做快进；reset = 强制对齐上游（丢弃本地提交，慎用）'
+        type: choice
+        options: [merge, reset]
+        default: merge
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: fxfall/ZWRT
+  # 上游 fxfall/ZWRT 目前只有 master；如需同步 next/nnp，改成 "master next nnp"
+  DEFAULT_BRANCHES: master
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+
+      - name: Sync branches from upstream
+        env:
+          IN_BRANCH: ${{ inputs.branch }}
+          IN_REF: ${{ inputs.upstream_ref }}
+          IN_MODE: ${{ inputs.mode }}
+        run: |
+          set -u
+          MODE="${IN_MODE:-merge}"
+          if [ -n "${IN_BRANCH}" ]; then
+            BRANCHES="${IN_BRANCH}"
+          else
+            BRANCHES="${DEFAULT_BRANCHES}"
+          fi
+          echo "同步模式: ${MODE} / 上游: ${UPSTREAM} / 分支: ${BRANCHES}"
+
+          for b in ${BRANCHES}; do
+            ref="${IN_REF:-$b}"
+            echo "::group::${b} <- ${UPSTREAM}/${ref}"
+
+            if ! git fetch --no-tags --prune upstream "+refs/heads/${ref}:refs/remotes/upstream/${ref}"; then
+              echo "::warning::上游不存在分支 ${ref}，跳过 ${b}"
+              echo "::endgroup::"
+              continue
+            fi
+
+            if git show-ref --verify --quiet "refs/remotes/origin/${b}"; then
+              git checkout -B "${b}" "origin/${b}"
+            else
+              git checkout -B "${b}"
+            fi
+
+            if git merge-base --is-ancestor HEAD "upstream/${ref}"; then
+              behind=$(git rev-list --count "HEAD..upstream/${ref}")
+              if [ "${behind}" = "0" ]; then
+                echo "${b} 已与上游一致（${ref}）"
+              elif [ "${MODE}" = "reset" ]; then
+                git reset --hard "upstream/${ref}"
+                git push --force-with-lease origin "HEAD:${b}"
+                echo "已强制对齐 ${behind} 个提交"
+              else
+                git merge --ff-only "upstream/${ref}"
+                git push origin "HEAD:${b}"
+                echo "已快进 ${behind} 个提交"
+              fi
+            else
+              ahead=$(git rev-list --count "upstream/${ref}..HEAD")
+              behind=$(git rev-list --count "HEAD..upstream/${ref}")
+              if [ "${MODE}" = "reset" ] && [ -n "${IN_BRANCH}" ]; then
+                git reset --hard "upstream/${ref}"
+                git push --force-with-lease origin "HEAD:${b}"
+                echo "::warning::${b} 与上游分叉（本地 ${ahead} / 上游 ${behind}），已按 reset 强制对齐"
+              else
+                echo "::warning::${b} 与 upstream/${ref} 已分叉（本地 ${ahead} / 上游 ${behind}），保持原样；需要覆盖请手动触发并选 reset"
+              fi
+            fi
+
+            echo "::endgroup::"
+          done
