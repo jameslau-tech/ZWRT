@@ -538,12 +538,13 @@ struct fttr_onu {
 	int64_t last_seen_mono;
 	int64_t assign_mono;	/* last Assign_ONU-ID, bounds O4 */
 	int64_t provision_mono;	/* last sign of progress in OMCI provisioning */
-	int64_t prov_sent_ms;	/* when the request in flight was sent */
+	int64_t prov_sent_ms;	/* most recent attempt, even on a local failure */
 	uint16_t prov_tid;	/* its transaction ID */
 	uint16_t prov_step;
 	uint16_t prov_total;	/* MIB upload length */
 	uint8_t prov_phase;	/* enum omci_prov_phase */
-	uint8_t prov_resends;
+	uint8_t prov_resends;	/* retry slots used, including local failures */
+	uint8_t prov_sent;	/* successful sends of this transaction */
 	bool prov_failed;	/* a request the service depends on was rejected */
 	bool mib_counts;	/* the ONU maintains its MIB data sync counter */
 	bool mib_check;		/* asked for its data GEM port, because the counter is 0 */
@@ -565,7 +566,7 @@ struct fttr_onu {
 	uint16_t omci_iphost;	/* ME 134 */
 	uint16_t omci_mgmt_vid;	/* VID this provisioning run uses, 0 = none */
 	/* ZWRT marker probe of this run; reset when the run starts */
-	bool omci_zwrt_done;	/* probe answered, refused or timed out */
+	bool omci_zwrt_done;	/* probe answered or attempts exhausted */
 	bool omci_is_zwrt;
 	uint16_t omci_zwrt_caps;
 	uint8_t omci_zwrt_mac[6];
@@ -815,10 +816,37 @@ void fttr_dba_build(const struct fttr_dba_in *in, unsigned int n_in,
 		    uint32_t guaranteed_mbps, uint32_t max_mbps,
 		    struct fttr_dba_table *t);
 
+/* Process totals across all ONUs. The six frame classes below are exclusive.
+ * ETH_P_ALL may deliver local requests too, so these are socket observations,
+ * independent of the hardware counters returned by onu_stats.
+ */
+struct fttr_omci_rx {
+	uint64_t socket_errors;
+	uint64_t socket_frames;
+	uint64_t short_frames;
+	uint64_t other_tpid;
+	uint64_t bad_format;
+	uint64_t non_response;
+	uint64_t unknown_gem;
+	uint64_t responses;		/* includes polls and late replies */
+	uint64_t provision_matches;	/* subset matching the pending transaction */
+};
+
+/* Process totals for provisioning requests (including retries), not polls.
+ * A full socket write does not imply delivery on the optical link.
+ */
+struct fttr_omci_tx {
+	uint64_t provision_attempts;
+	uint64_t provision_errors;
+	uint32_t last_errno;		/* last failure, zero until then, EIO for short write */
+};
+
 struct fttr_ctx {
 	int periph_fd;
 	int omci_sock;
 	int omci_ifindex;
+	struct fttr_omci_rx omci_rx;
+	struct fttr_omci_tx omci_tx;
 	uint8_t host_mac[6];
 	bool hw_ready;
 	bool laser_on;
